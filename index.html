@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Largest walkable shapes, UC Berkeley</title>
+<title>Largest walkable shapes on campus</title>
 <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
 <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
 <style>
@@ -11,7 +11,9 @@
  header{padding:8px 10px;display:flex;flex-wrap:wrap;gap:8px;align-items:center}
  #map{flex:1;min-height:300px}
  button,select{font:inherit;padding:5px 9px}
- #status{width:100%}
+ #status,#note{width:100%}
+ #matches{max-width:100%}
+ #find{display:flex;gap:6px}
  #list{margin:0;padding:0 10px 8px 30px}
  #list li{cursor:pointer;padding:2px 0}
  .corner{background:#222;border:2px solid #fff;border-radius:50%}
@@ -20,10 +22,12 @@
 </head>
 <body>
 <header>
+ <form id="find"><input id="campus" placeholder="Any campus, e.g. Stanford University" size="28" required> <button>Load campus</button></form>
+ <select id="matches" hidden></select>
  <select id="shape">
   <option value="circle">Circle</option><option value="square">Square</option>
   <option value="rectangle">Rectangle</option><option value="triangle">Triangle (equilateral)</option>
-  <option value="star">Star (5-point)</option>
+  <option value="star">Star (5-point)</option><option value="line">Straight line</option>
  </select>
  <select id="mode">
   <option value="loop">Loop: outline must be clear</option>
@@ -34,6 +38,7 @@
  <button id="go" disabled>Find top 3</button>
  <button id="reset">Reset boundary</button>
  <label>Saved Overpass JSON: <input type="file" id="file" accept=".json,application/json"></label>
+ <div id="note">UC Berkeley central campus (rough outline).</div>
  <div id="status">Loading buildings from OpenStreetMap…</div>
 </header>
 <ol id="list"></ol>
@@ -247,6 +252,41 @@ function refine(found, shape, W, mode, res, margin, taken) {
   return {poly, size};
 }
 
+// Longest straight line: longest clear run along the rows of a rotated grid, every 1 degree
+function findLine(W, res, margin, taken, progress) {
+  let best = null, bestL = 0;
+  for (let deg = 0; deg < 180; deg++) {
+    if (deg % 10 === 0) progress(deg);
+    const {g, nx, ny, x0, y0, unrot} = raster(W, res, margin, deg*Math.PI/180, taken);
+    for (let j = 0; j < ny; j++) for (let i = 0, start = 0; i <= nx; i++) {
+      if (i < nx && !g[j*nx+i]) continue;
+      if ((i-1-start)*res > bestL) {
+        const poly = [unrot(x0+start*res, y0+j*res), unrot(x0+(i-1)*res, y0+j*res)];
+        if (distinctLine(poly, taken) && clear(poly, W, 'loop', margin, taken)) { bestL = (i-1-start)*res; best = {poly}; }
+      }
+      start = i+1;
+    }
+  }
+  return best;
+}
+const distinctLine = (p, taken) => taken.every(t => ptSeg(centroid(p), t[0], t[1]) > 50);
+const length = p => Math.hypot(p[1][0]-p[0][0], p[1][1]-p[0][1]);
+function refineLine({poly}, W, res, margin, taken) {
+  const ok = q => distinctLine(q, taken) && clear(q, W, 'loop', margin, taken);
+  for (let step = res; step >= 0.5; step /= 2)
+    for (let grew = true; grew;) {
+      grew = false;
+      const L = length(poly), u = [(poly[1][0]-poly[0][0])/L, (poly[1][1]-poly[0][1])/L];
+      search: for (const end of [0,1]) for (const side of [0, step, -step]) {
+        const k = end ? step : -step;
+        const q = poly.map(p => p.slice());
+        q[end] = [q[end][0] + u[0]*k - u[1]*side, q[end][1] + u[1]*k + u[0]*side];
+        if (length(q) > L + step/2 && ok(q)) { poly = q; grew = true; break search; }
+      }
+    }
+  return {poly, length:length(poly)};
+}
+
 function area(p) { return Math.abs(edges(p).reduce((s,[a,b]) => s + a[0]*b[1] - b[0]*a[1], 0))/2; }
 
 function solve(W, shape, mode, res, margin, report) {
@@ -255,17 +295,19 @@ function solve(W, shape, mode, res, margin, report) {
   const [x0,y0,x1,y1] = bbox(W.boundary);
   let maxSize = Math.hypot(x1-x0, y1-y0)/2;
   for (let n = 1; n <= 3; n++) {
-    let found = shape === 'rectangle'
+    let found = shape === 'line'
+      ? findLine(W, res, margin, taken, d => report(`Candidate ${n}: angle ${d}°…`))
+      : shape === 'rectangle'
       ? findRect(W, mode, res, margin, taken, d => report(`Candidate ${n}: angle ${d}°…`))
       : findFixed(shape, W, mode, res, margin, taken, maxSize, s => report(`Candidate ${n}: trying size ${s} m…`));
     if (!found) break;
     if (found.size) maxSize = found.size;        // later raster hits are no bigger
-    found = refine(found, shape, W, mode, res, margin, taken);
+    found = shape === 'line' ? refineLine(found, W, res, margin, taken) : refine(found, shape, W, mode, res, margin, taken);
     found.area = area(found.poly);
     found.perimeter = edges(found.poly).reduce((s,[a,b]) => s + Math.hypot(b[0]-a[0], b[1]-a[1]), 0);
     out.push(found); taken.push(found.poly);
   }
-  return out.sort((a,b) => b.area - a.area);
+  return out.sort((a,b) => (b.length || b.area) - (a.length || a.area));
 }
 
 if (typeof self !== 'undefined') self.onmessage = ({data:d}) =>
@@ -275,7 +317,8 @@ if (typeof self !== 'undefined') self.onmessage = ({data:d}) =>
 <script>
 // Approximate central-campus outline (lat, lon). Drag the handles to correct it.
 const CENTRAL = [[37.8738,-122.2665],[37.8754,-122.2579],[37.8695,-122.2518],[37.8681,-122.2660]];
-const LAT0 = 37.872, LON0 = -122.259, MX = 111320*Math.cos(LAT0*Math.PI/180), MY = 110990;
+let LAT0 = 37.872, LON0 = -122.259, MX = 111320*Math.cos(LAT0*Math.PI/180);
+const MY = 110990;
 const toM = ([lat,lon]) => [(lon-LON0)*MX, (lat-LAT0)*MY];
 const toLL = ([x,y]) => [LAT0 + y/MY, LON0 + x/MX];
 const $ = id => document.getElementById(id);
@@ -284,7 +327,7 @@ const COLORS = ['#d7191c','#2c7bb6','#1a9641'];
 const map = L.map('map').setView([37.872,-122.2592], 16);
 L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {maxZoom:19, attribution:'© OpenStreetMap contributors'}).addTo(map);
 const results = L.layerGroup().addTo(map), footprints = L.layerGroup().addTo(map), handles = L.layerGroup().addTo(map);
-let boundary = CENTRAL.map(p => [...p]), buildings = null, worker = null;
+let home = CENTRAL, boundary = CENTRAL.map(p => [...p]), buildings = null, worker = null, box = null, loadId = 0;
 const outline = L.polygon(boundary, {color:'#222', dashArray:'6', fill:false}).addTo(map);
 
 function stop() { if (worker) worker.terminate(); worker = null; $('go').textContent = 'Find top 3'; }
@@ -293,12 +336,12 @@ function clearResults() { stop(); results.clearLayers(); $('list').innerHTML = '
 function drawHandles() {
   handles.clearLayers(); outline.setLatLngs(boundary);
   const mk = (ll, cls, size) => L.marker(ll, {draggable:true, icon:L.divIcon({className:cls, iconSize:[size,size]})}).addTo(handles);
-  boundary.forEach((p,i) => {
+  if (boundary.length <= 60) boundary.forEach((p,i) => {
     mk(p, 'corner', 16).on('drag', e => { const q = e.target.getLatLng(); boundary[i] = [q.lat,q.lng]; outline.setLatLngs(boundary); })
-      .on('dragend', () => { clearResults(); drawHandles(); });
+      .on('dragend', changed);
     const n = boundary[(i+1) % boundary.length];
     mk([(p[0]+n[0])/2, (p[1]+n[1])/2], 'mid', 11).on('dragend', e => {
-      const q = e.target.getLatLng(); boundary.splice(i+1, 0, [q.lat,q.lng]); clearResults(); drawHandles(); });
+      const q = e.target.getLatLng(); boundary.splice(i+1, 0, [q.lat,q.lng]); changed(); });
   });
 }
 
@@ -338,19 +381,74 @@ function useData(json) {
   $('go').disabled = !buildings.length;
   $('status').textContent = buildings.length ? `${buildings.length} buildings loaded.` : 'No buildings in that file.';
 }
-async function download() {
-  const box = '(37.862,-122.272,37.880,-122.245)';
-  const q = `[out:json][timeout:90];(way["building"]${box};relation["building"]${box};);out geom;`;
+const bounds = pts => [Math.min(...pts.map(p=>p[0])), Math.min(...pts.map(p=>p[1])), Math.max(...pts.map(p=>p[0])), Math.max(...pts.map(p=>p[1]))];
+async function download() {                      // buildings for the current boundary, plus padding
+  const id = ++loadId, [s,w,n,e] = bounds(boundary), want = [s-.002, w-.002, n+.002, e+.002];
+  buildings = null; box = null; footprints.clearLayers(); $('go').disabled = true;
+  $('status').textContent = 'Loading buildings from OpenStreetMap…';
+  const b = `(${want.join(',')})`;
+  const q = `[out:json][timeout:90];(way["building"]${b};relation["building"]${b};);out geom;`;
   try {
     const r = await fetch('https://overpass-api.de/api/interpreter', {method:'POST', body:new URLSearchParams({data:q})});
     if (!r.ok) throw new Error('HTTP ' + r.status);
-    useData(await r.json());
+    const json = await r.json();
+    if (id !== loadId) return;
+    if (json.remark) throw new Error(json.remark);    // Overpass timeouts return partial data
+    box = want; useData(json);
   } catch (e) {
-    if (!buildings) $('status').textContent = `Could not download buildings (${e.message}). Reload, or choose a saved Overpass JSON file.`;
+    if (id === loadId) $('status').textContent = `Could not download buildings (${e.message}). Load the campus again, or choose a saved Overpass JSON file.`;
   }
 }
+function changed() {                             // after a boundary edit
+  clearResults(); drawHandles();
+  const [s,w,n,e] = bounds(boundary);
+  if (box && (s < box[0] || w < box[1] || n > box[2] || e > box[3])) download();
+}
+function setCampus(ring) {
+  home = ring; boundary = ring.map(p => [...p]);
+  const [s,w,n,e] = bounds(ring);
+  LAT0 = (s+n)/2; LON0 = (w+e)/2; MX = 111320*Math.cos(LAT0*Math.PI/180);
+  clearResults(); drawHandles(); map.fitBounds(outline.getBounds()); download();
+}
+
+// Campus lookup: OpenStreetMap's Nominatim geocoder, one request per button press
+let matches = [];
+const ringArea = r => Math.abs(r.reduce((s,a,i) => { const b = r[(i+1)%r.length]; return s + a[0]*b[1] - b[0]*a[1]; }, 0))/2;
+function choose(m) {
+  const g = m.geojson;
+  const parts = g.type === 'Polygon' ? [g.coordinates[0]] : g.type === 'MultiPolygon' ? g.coordinates.map(p => p[0]) : [];
+  let ring, note = '';
+  if (parts.length) {
+    ring = parts.sort((a,b) => ringArea(b) - ringArea(a))[0].slice(0,-1).map(([lon,lat]) => [lat,lon]);
+    if (parts.length > 1) note = ` Using the largest of ${parts.length} separate parts.`;
+  } else {
+    const lat = +m.lat, lon = +m.lon, d = .003, e = d/Math.cos(lat*Math.PI/180);
+    ring = [[lat+d,lon-e],[lat+d,lon+e],[lat-d,lon+e],[lat-d,lon-e]];
+    note = ' No outline is mapped, so drag this placeholder box to fit.';
+  }
+  setCampus(ring);
+  $('list').innerHTML = ''; $('note').textContent = m.display_name + '.' + note;
+}
+$('find').onsubmit = async e => {
+  e.preventDefault();
+  $('status').textContent = 'Searching…';
+  try {
+    const url = 'https://nominatim.openstreetmap.org/search?' + new URLSearchParams({q:$('campus').value, format:'jsonv2', limit:5, polygon_geojson:1, polygon_threshold:0.0001});
+    const r = await fetch(url);
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    matches = await r.json();
+    if (!matches.length) { $('status').textContent = 'No match. Try the full campus name.'; return; }
+    const poly = m => /Polygon/.test(m.geojson.type);
+    matches.sort((a,b) => poly(b) - poly(a));
+    $('matches').replaceChildren(...matches.map((m,i) => new Option(m.display_name, i)));
+    $('matches').hidden = matches.length < 2;
+    choose(matches[0]);
+  } catch (err) { $('status').textContent = 'Campus search failed: ' + err.message; }
+};
+$('matches').onchange = () => choose(matches[$('matches').value]);
 
 function describe(c, shape) {
+  if (shape === 'line') return `${c.length.toFixed(0)} m long`;
   const dims = shape === 'circle' ? `radius ${c.size.toFixed(0)} m`
     : shape === 'rectangle' ? `${c.w.toFixed(0)} × ${c.h.toFixed(0)} m`
     : shape === 'square' ? `side ${(c.size*Math.SQRT2).toFixed(0)} m`
@@ -362,7 +460,7 @@ function show(found, shape) {
   $('status').textContent = `Done. ${found.length} candidate(s); tap one to zoom.`;
   map.fitBounds(outline.getBounds());
   found.forEach((c,i) => {
-    const layer = L.polygon(c.poly.map(toLL), {color:COLORS[i], weight:4-i*.5, fillOpacity:$('mode').value === 'disk' ? .25 : 0})
+    const layer = (shape === 'line' ? L.polyline : L.polygon)(c.poly.map(toLL), {color:COLORS[i], weight:4-i*.5, fill:shape !== 'line', fillOpacity:$('mode').value === 'disk' ? .25 : 0})
       .bindPopup(`#${i+1}: ${describe(c, shape)}`).addTo(results);
     const li = document.createElement('li');
     li.style.color = COLORS[i]; li.textContent = describe(c, shape);
@@ -379,11 +477,15 @@ $('go').onclick = () => {
   worker.onmessage = ({data}) => { if (data.done) { stop(); show(data.done, shape); } else $('status').textContent = data.text; };
   worker.onerror = e => { stop(); $('status').textContent = 'Search failed: ' + e.message; };
   $('go').textContent = 'Stop';
+  $('status').textContent = 'Searching…';
+  const [s,w,n,e] = bounds(boundary);
+  const res = Math.max(+$('res').value, Math.ceil(Math.sqrt((n-s)*MY*(e-w)*MX / 150000)));
+  if (res > +$('res').value) $('status').textContent = `Large campus: using a ${res} m grid.`;
   worker.postMessage({world:{boundary:boundary.map(toM), buildings:buildings.map(b => ({rings:b.rings}))},
-    shape, mode:$('mode').value, res:+$('res').value, margin:+$('margin').value});
+    shape, mode:$('mode').value, res, margin:+$('margin').value});
 };
-['shape','mode','res','margin'].forEach(id => $(id).onchange = clearResults);
-$('reset').onclick = () => { boundary = CENTRAL.map(p => [...p]); clearResults(); drawHandles(); };
+['shape','mode','res','margin'].forEach(id => $(id).onchange = () => { clearResults(); $('mode').disabled = $('shape').value === 'line'; });
+$('reset').onclick = () => { boundary = home.map(p => [...p]); changed(); };
 $('file').onchange = async e => {
   try { useData(JSON.parse(await e.target.files[0].text())); }
   catch (err) { $('status').textContent = 'Could not read that file: ' + err.message; }
