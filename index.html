@@ -1,0 +1,394 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Largest walkable shapes, UC Berkeley</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<style>
+ body{margin:0;font:14px system-ui,sans-serif;display:flex;flex-direction:column;height:100vh;height:100dvh}
+ header{padding:8px 10px;display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+ #map{flex:1;min-height:300px}
+ button,select{font:inherit;padding:5px 9px}
+ #status{width:100%}
+ #list{margin:0;padding:0 10px 8px 30px}
+ #list li{cursor:pointer;padding:2px 0}
+ .corner{background:#222;border:2px solid #fff;border-radius:50%}
+ .mid{background:#fff;border:2px solid #222;border-radius:50%;opacity:.7}
+</style>
+</head>
+<body>
+<header>
+ <select id="shape">
+  <option value="circle">Circle</option><option value="square">Square</option>
+  <option value="rectangle">Rectangle</option><option value="triangle">Triangle (equilateral)</option>
+  <option value="star">Star (5-point)</option>
+ </select>
+ <select id="mode">
+  <option value="loop">Loop: outline must be clear</option>
+  <option value="disk">Filled: whole interior clear</option>
+ </select>
+ <label>Grid <select id="res"><option value="4">4 m (fast)</option><option value="2">2 m (finer, slower)</option></select></label>
+ <label>Clearance <select id="margin"><option>0</option><option selected>1</option><option>3</option></select> m</label>
+ <button id="go" disabled>Find top 3</button>
+ <button id="reset">Reset boundary</button>
+ <label>Saved Overpass JSON: <input type="file" id="file" accept=".json,application/json"></label>
+ <div id="status">Loading buildings from OpenStreetMap…</div>
+</header>
+<ol id="list"></ol>
+<div id="map"></div>
+
+<script id="solver" type="javascript/worker">
+// Everything here works in local metres.
+const TAU = Math.PI * 2;
+
+function template(shape, size, ang) {           // size = circumradius
+  let pts = [];
+  if (shape === 'circle') for (let i = 0; i < 72; i++) pts.push([size*Math.cos(i*TAU/72), size*Math.sin(i*TAU/72)]);
+  else if (shape === 'star') for (let i = 0; i < 10; i++) {
+    const r = i % 2 ? size * 0.381966 : size, a = ang + Math.PI/2 + i*Math.PI/5;
+    pts.push([r*Math.cos(a), r*Math.sin(a)]);
+  } else {
+    const n = shape === 'square' ? 4 : 3, a0 = shape === 'square' ? Math.PI/4 : Math.PI/2;
+    for (let i = 0; i < n; i++) { const a = ang + a0 + i*TAU/n; pts.push([size*Math.cos(a), size*Math.sin(a)]); }
+  }
+  return pts;
+}
+function pip(x, y, rings) {                      // even-odd, so courtyards stay open
+  let inside = false;
+  for (const r of rings) for (let i = 0, j = r.length-1; i < r.length; j = i++) {
+    const [xi, yi] = r[i], [xj, yj] = r[j];
+    if ((yi > y) !== (yj > y) && x < (xj-xi)*(y-yi)/(yj-yi) + xi) inside = !inside;
+  }
+  return inside;
+}
+function ptSeg(p, a, b) {
+  const dx = b[0]-a[0], dy = b[1]-a[1];
+  const t = Math.max(0, Math.min(1, ((p[0]-a[0])*dx + (p[1]-a[1])*dy) / (dx*dx + dy*dy || 1)));
+  return Math.hypot(p[0]-a[0]-t*dx, p[1]-a[1]-t*dy);
+}
+function segDist(a, b, c, d) {
+  const o = (p,q,r) => Math.sign((q[0]-p[0])*(r[1]-p[1]) - (q[1]-p[1])*(r[0]-p[0]));
+  if (o(a,b,c)*o(a,b,d) < 0 && o(c,d,a)*o(c,d,b) < 0) return 0;
+  return Math.min(ptSeg(a,c,d), ptSeg(b,c,d), ptSeg(c,a,b), ptSeg(d,a,b));
+}
+const bbox = pts => pts.reduce((b,[x,y]) => [Math.min(b[0],x), Math.min(b[1],y), Math.max(b[2],x), Math.max(b[3],y)], [1e9,1e9,-1e9,-1e9]);
+const edges = ring => ring.map((p,i) => [p, ring[(i+1) % ring.length]]);
+const centroid = p => [p.reduce((s,q)=>s+q[0],0)/p.length, p.reduce((s,q)=>s+q[1],0)/p.length];
+
+// Exact vector test of a candidate polygon (the raster search is only approximate)
+function clear(poly, W, mode, margin, taken) {
+  const bb = bbox(poly), pe = edges(poly);
+  if (!poly.every(([x,y]) => pip(x, y, [W.boundary]))) return false;
+  for (const [a,b] of pe) for (const [c,d] of edges(W.boundary)) if (segDist(a,b,c,d) === 0) return false;
+  for (const B of W.buildings.concat(taken.map(t => ({rings:[t], bb:bbox(t)})))) {
+    const m = margin + 0.01;
+    if (B.bb[0] > bb[2]+m || B.bb[2] < bb[0]-m || B.bb[1] > bb[3]+m || B.bb[3] < bb[1]-m) continue;
+    if (poly.some(([x,y]) => pip(x, y, B.rings))) return false;
+    for (const ring of B.rings) {
+      for (const [c,d] of edges(ring)) for (const [a,b] of pe) if (segDist(a,b,c,d) <= margin) return false;
+      if (mode === 'disk' && pip(ring[0][0], ring[0][1], [poly])) return false;
+    }
+  }
+  // never wrap around an earlier candidate
+  return !taken.some(t => { const c = centroid(t); return pip(c[0], c[1], [poly]); });
+}
+
+// Grid of blocked cells, in a frame rotated by -theta
+function raster(W, res, margin, theta, taken) {
+  const c = Math.cos(theta), s = Math.sin(theta);
+  const rot = ([x,y]) => [x*c + y*s, -x*s + y*c];
+  const bound = W.boundary.map(rot), [x0,y0,x1,y1] = bbox(bound);
+  const nx = Math.ceil((x1-x0)/res)+1, ny = Math.ceil((y1-y0)/res)+1;
+  const g = new Uint8Array(nx*ny).fill(1);
+  function fill(rings, v) {
+    const [,by0,,by1] = bbox(rings.flat());
+    for (let j = Math.max(0, Math.floor((by0-y0)/res)); j <= Math.min(ny-1, Math.ceil((by1-y0)/res)); j++) {
+      const y = y0 + j*res, xs = [];
+      for (const r of rings) for (const [a,b] of edges(r))
+        if ((a[1] > y) !== (b[1] > y)) xs.push(a[0] + (b[0]-a[0])*(y-a[1])/(b[1]-a[1]));
+      xs.sort((p,q) => p-q);
+      for (let k = 0; k+1 < xs.length; k += 2) {
+        const i0 = Math.max(0, Math.ceil((xs[k]-x0)/res)), i1 = Math.min(nx-1, Math.floor((xs[k+1]-x0)/res));
+        if (i1 >= i0) g.fill(v, j*nx+i0, j*nx+i1+1);
+      }
+    }
+  }
+  function stroke(ring, w) {                     // block cells within w of an edge
+    for (const [a,b] of edges(ring)) {
+      const n = Math.ceil(Math.hypot(b[0]-a[0], b[1]-a[1]) / (res/2)) || 1, k = Math.ceil(w/res);
+      for (let t = 0; t <= n; t++) {
+        const px = a[0]+(b[0]-a[0])*t/n, py = a[1]+(b[1]-a[1])*t/n;
+        const ci = Math.round((px-x0)/res), cj = Math.round((py-y0)/res);
+        for (let j = cj-k; j <= cj+k; j++) for (let i = ci-k; i <= ci+k; i++)
+          if (i >= 0 && j >= 0 && i < nx && j < ny && Math.hypot(x0+i*res-px, y0+j*res-py) <= w) g[j*nx+i] = 1;
+      }
+    }
+  }
+  fill([bound], 0); stroke(bound, res/2);
+  for (const rings of W.buildings.map(b => b.rings).concat(taken.map(t => [t]))) {
+    const rr = rings.map(r => r.map(rot));
+    fill(rr, 1); rr.forEach(r => stroke(r, margin + res/2));
+  }
+  const unrot = (x,y) => [x*c - y*s, x*s + y*c];
+  return {g, nx, ny, x0, y0, res, unrot};
+}
+
+// Circle, square, triangle, star: largest size first, every angle, every centre
+function findFixed(shape, W, mode, res, margin, taken, maxSize, progress) {
+  const G = raster(W, res, margin, 0, taken), {g, nx, ny, x0, y0, unrot} = G;
+  const pre = new Int32Array((nx+1)*ny);
+  for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) pre[j*(nx+1)+i+1] = pre[j*(nx+1)+i] + g[j*nx+i];
+  const sym = {circle:1, square:TAU/4, triangle:TAU/3, star:TAU/5}[shape];
+  const nang = {circle:1, square:18, triangle:24, star:18}[shape];
+  for (let size = maxSize; size > 2*res; size -= res) {
+    progress(Math.round(size));
+    for (let k = 0; k < nang; k++) {
+      const poly = template(shape, size, k*sym/nang), cells = poly.map(p => [p[0]/res, p[1]/res]);
+      const [a,b,c,d] = bbox(cells).map(Math.round);
+      const off = [], spans = [];
+      for (const [p,q] of edges(cells)) {
+        const n = Math.ceil(Math.hypot(q[0]-p[0], q[1]-p[1])*1.5) || 1;
+        for (let t = 0; t < n; t++) off.push(Math.round(p[1]+(q[1]-p[1])*t/n)*nx + Math.round(p[0]+(q[0]-p[0])*t/n));
+      }
+      // spread the test order so blocked placements are rejected early
+      const order = off.map((_,i) => off[(i*97) % off.length]);
+      if (mode === 'disk') for (let dy = b; dy <= d; dy++) {
+        const xs = [];
+        for (const [p,q] of edges(cells)) if ((p[1] > dy) !== (q[1] > dy)) xs.push(p[0]+(q[0]-p[0])*(dy-p[1])/(q[1]-p[1]));
+        xs.sort((u,v) => u-v);
+        for (let h = 0; h+1 < xs.length; h += 2) if (Math.floor(xs[h+1]) >= Math.ceil(xs[h])) spans.push([dy, Math.ceil(xs[h]), Math.floor(xs[h+1])]);
+      }
+      for (let j = -b; j < ny-d; j++) next: for (let i = -a; i < nx-c; i++) {
+        const at = j*nx+i;
+        for (let m = 0; m < order.length; m++) if (g[at+order[m]]) continue next;
+        for (const [dy,l,r] of spans) { const row = (j+dy)*(nx+1); if (pre[row+i+r+1] !== pre[row+i+l]) continue next; }
+        const real = poly.map(([x,y]) => unrot(x + x0 + i*res, y + y0 + j*res));
+        if (clear(real, W, mode, margin, taken)) return {poly:real, size};
+      }
+    }
+  }
+  return null;
+}
+
+// Rectangles of any aspect ratio, maximising area
+function findRect(W, mode, res, margin, taken, progress) {
+  let best = null, bestA = 0;
+  for (let deg = 0; deg < 90; deg += 5) {
+    progress(deg);
+    const G = raster(W, res, margin, deg*Math.PI/180, taken), {g, nx, ny, x0, y0, unrot} = G;
+    const consider = (i0,j0,i1,j1) => {
+      const area = (i1-i0)*(j1-j0)*res*res;
+      if (area <= bestA || i1-i0 < 2 || j1-j0 < 2) return;
+      const poly = [[i0,j0],[i1,j0],[i1,j1],[i0,j1]].map(([i,j]) => unrot(x0+i*res, y0+j*res));
+      if (clear(poly, W, mode, margin, taken)) { bestA = area; best = {poly, w:(i1-i0)*res, h:(j1-j0)*res}; }
+    };
+    if (mode === 'disk') {                        // largest empty rectangle, stack method
+      const h = new Int32Array(nx+1);
+      for (let j = 0; j < ny; j++) {
+        for (let i = 0; i < nx; i++) h[i] = g[j*nx+i] ? 0 : h[i]+1;
+        const st = [];
+        for (let i = 0; i <= nx; i++) {
+          while (st.length && h[st[st.length-1]] >= h[i]) {
+            const top = st.pop(), left = st.length ? st[st.length-1]+1 : 0;
+            consider(left, j-h[top]+1, i-1, j);
+          }
+          st.push(i);
+        }
+      }
+    } else {                                      // four clear edges: every pair of rows
+      const up = new Int32Array(nx*ny);           // first row of the clear run ending here
+      for (let i = 0; i < nx; i++) for (let j = 0, start = 0; j < ny; j++) { if (g[j*nx+i]) start = j+1; up[j*nx+i] = start; }
+      for (let j1 = 1; j1 < ny; j1++) for (let j0 = 0; j0 < j1; j0++) {
+        if ((j1-j0)*(nx-1)*res*res <= bestA) break;
+        let first = -1, last = -1;
+        for (let i = 0; i <= nx; i++) {
+          if (i === nx || g[j0*nx+i] || g[j1*nx+i]) {
+            if (first >= 0) consider(first, j0, last, j1);
+            first = -1;
+          } else if (up[j1*nx+i] <= j0) { if (first < 0) first = i; last = i; }
+        }
+      }
+    }
+  }
+  return best;
+}
+
+// The grid is conservative, so grow and nudge each hit against the exact geometry
+function refine(found, shape, W, mode, res, margin, taken) {
+  const ok = p => clear(p, W, mode, margin, taken);
+  if (shape === 'rectangle') {
+    let p = found.poly;
+    const along = (a,b) => { const l = Math.hypot(b[0]-a[0], b[1]-a[1]); return [(b[0]-a[0])/l, (b[1]-a[1])/l]; };
+    const u = along(p[0],p[1]), v = along(p[0],p[3]);
+    for (let step = res; step >= 0.5; step /= 2)
+      for (let grew = true; grew;) {
+        grew = false;
+        for (const [ids, d, k] of [[[1,2],u,1], [[0,3],u,-1], [[2,3],v,1], [[0,1],v,-1]]) {
+          const q = p.map((pt,i) => ids.includes(i) ? [pt[0]+d[0]*k*step, pt[1]+d[1]*k*step] : pt);
+          if (ok(q)) { p = q; grew = true; }
+        }
+      }
+    return {poly:p, w:Math.hypot(p[1][0]-p[0][0], p[1][1]-p[0][1]), h:Math.hypot(p[3][0]-p[0][0], p[3][1]-p[0][1])};
+  }
+  let {poly, size} = found, [cx,cy] = centroid(poly);
+  let ang = Math.atan2(poly[0][1]-cy, poly[0][0]-cx);
+  const base = Math.atan2(template(shape,1,0)[0][1], template(shape,1,0)[0][0]);
+  ang = shape === 'circle' ? 0 : ang - base;
+  for (let step = res; step >= 0.5; step /= 2)
+    for (let grew = true; grew;) {
+      grew = false;
+      search: for (const da of [0, 0.02, -0.02]) for (const dx of [0,step,-step]) for (const dy of [0,step,-step]) {
+        const q = template(shape, size+step, ang+da).map(([x,y]) => [x+cx+dx, y+cy+dy]);
+        if (ok(q)) { poly = q; size += step; cx += dx; cy += dy; ang += da; grew = true; break search; }
+      }
+    }
+  return {poly, size};
+}
+
+function area(p) { return Math.abs(edges(p).reduce((s,[a,b]) => s + a[0]*b[1] - b[0]*a[1], 0))/2; }
+
+function solve(W, shape, mode, res, margin, report) {
+  W.buildings.forEach(b => b.bb = bbox(b.rings.flat()));
+  const out = [], taken = [];
+  const [x0,y0,x1,y1] = bbox(W.boundary);
+  let maxSize = Math.hypot(x1-x0, y1-y0)/2;
+  for (let n = 1; n <= 3; n++) {
+    let found = shape === 'rectangle'
+      ? findRect(W, mode, res, margin, taken, d => report(`Candidate ${n}: angle ${d}°…`))
+      : findFixed(shape, W, mode, res, margin, taken, maxSize, s => report(`Candidate ${n}: trying size ${s} m…`));
+    if (!found) break;
+    if (found.size) maxSize = found.size;        // later raster hits are no bigger
+    found = refine(found, shape, W, mode, res, margin, taken);
+    found.area = area(found.poly);
+    found.perimeter = edges(found.poly).reduce((s,[a,b]) => s + Math.hypot(b[0]-a[0], b[1]-a[1]), 0);
+    out.push(found); taken.push(found.poly);
+  }
+  return out.sort((a,b) => b.area - a.area);
+}
+
+if (typeof self !== 'undefined') self.onmessage = ({data:d}) =>
+  self.postMessage({done: solve(d.world, d.shape, d.mode, d.res, d.margin, text => self.postMessage({text}))});
+</script>
+
+<script>
+// Approximate central-campus outline (lat, lon). Drag the handles to correct it.
+const CENTRAL = [[37.8738,-122.2665],[37.8754,-122.2579],[37.8695,-122.2518],[37.8681,-122.2660]];
+const LAT0 = 37.872, LON0 = -122.259, MX = 111320*Math.cos(LAT0*Math.PI/180), MY = 110990;
+const toM = ([lat,lon]) => [(lon-LON0)*MX, (lat-LAT0)*MY];
+const toLL = ([x,y]) => [LAT0 + y/MY, LON0 + x/MX];
+const $ = id => document.getElementById(id);
+const COLORS = ['#d7191c','#2c7bb6','#1a9641'];
+
+const map = L.map('map').setView([37.872,-122.2592], 16);
+L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {maxZoom:19, attribution:'© OpenStreetMap contributors'}).addTo(map);
+const results = L.layerGroup().addTo(map), footprints = L.layerGroup().addTo(map), handles = L.layerGroup().addTo(map);
+let boundary = CENTRAL.map(p => [...p]), buildings = null, worker = null;
+const outline = L.polygon(boundary, {color:'#222', dashArray:'6', fill:false}).addTo(map);
+
+function stop() { if (worker) worker.terminate(); worker = null; $('go').textContent = 'Find top 3'; }
+function clearResults() { stop(); results.clearLayers(); $('list').innerHTML = ''; }
+
+function drawHandles() {
+  handles.clearLayers(); outline.setLatLngs(boundary);
+  const mk = (ll, cls, size) => L.marker(ll, {draggable:true, icon:L.divIcon({className:cls, iconSize:[size,size]})}).addTo(handles);
+  boundary.forEach((p,i) => {
+    mk(p, 'corner', 16).on('drag', e => { const q = e.target.getLatLng(); boundary[i] = [q.lat,q.lng]; outline.setLatLngs(boundary); })
+      .on('dragend', () => { clearResults(); drawHandles(); });
+    const n = boundary[(i+1) % boundary.length];
+    mk([(p[0]+n[0])/2, (p[1]+n[1])/2], 'mid', 11).on('dragend', e => {
+      const q = e.target.getLatLng(); boundary.splice(i+1, 0, [q.lat,q.lng]); clearResults(); drawHandles(); });
+  });
+}
+
+function joinRings(ways) {                       // stitch relation member ways into closed rings
+  const same = (a,b) => a[0] === b[0] && a[1] === b[1], rings = [];
+  const todo = ways.map(w => w.slice());
+  while (todo.length) {
+    const r = todo.pop();
+    for (let grew = true; grew && !same(r[0], r[r.length-1]);) {
+      grew = false;
+      for (let i = 0; i < todo.length; i++) {
+        let w = todo[i];
+        if (same(w[w.length-1], r[r.length-1])) w = w.slice().reverse();
+        if (same(w[0], r[r.length-1])) { r.push(...w.slice(1)); todo.splice(i,1); grew = true; break; }
+      }
+    }
+    if (r.length > 3 && same(r[0], r[r.length-1])) rings.push(r.slice(0,-1));
+  }
+  return rings;
+}
+function parse(json) {
+  const out = [];
+  for (const el of json.elements) {
+    const t = el.tags || {};
+    if (t.location === 'underground' || Number(t.layer) < 0) continue;  // walkable on top
+    const ll = g => g.map(p => [p.lat, p.lon]);
+    const ways = el.type === 'way' ? [ll(el.geometry)]
+      : (el.members || []).filter(m => m.geometry && (m.role === 'outer' || m.role === 'inner')).map(m => ll(m.geometry));
+    const rings = joinRings(ways);
+    if (rings.length) out.push({ll: rings, rings: rings.map(r => r.map(toM))});
+  }
+  return out;
+}
+function useData(json) {
+  clearResults(); buildings = parse(json); footprints.clearLayers();
+  buildings.forEach(b => L.polygon(b.ll, {color:'#555', weight:1, fillOpacity:.25, interactive:false}).addTo(footprints));
+  $('go').disabled = !buildings.length;
+  $('status').textContent = buildings.length ? `${buildings.length} buildings loaded.` : 'No buildings in that file.';
+}
+async function download() {
+  const box = '(37.862,-122.272,37.880,-122.245)';
+  const q = `[out:json][timeout:90];(way["building"]${box};relation["building"]${box};);out geom;`;
+  try {
+    const r = await fetch('https://overpass-api.de/api/interpreter', {method:'POST', body:new URLSearchParams({data:q})});
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    useData(await r.json());
+  } catch (e) {
+    if (!buildings) $('status').textContent = `Could not download buildings (${e.message}). Reload, or choose a saved Overpass JSON file.`;
+  }
+}
+
+function describe(c, shape) {
+  const dims = shape === 'circle' ? `radius ${c.size.toFixed(0)} m`
+    : shape === 'rectangle' ? `${c.w.toFixed(0)} × ${c.h.toFixed(0)} m`
+    : shape === 'square' ? `side ${(c.size*Math.SQRT2).toFixed(0)} m`
+    : shape === 'triangle' ? `side ${(c.size*Math.sqrt(3)).toFixed(0)} m` : `point radius ${c.size.toFixed(0)} m`;
+  return `${dims}, perimeter ${c.perimeter.toFixed(0)} m, area ${(c.area/1e4).toFixed(2)} ha`;
+}
+function show(found, shape) {
+  if (!found.length) { $('status').textContent = 'Nothing fits inside this boundary.'; return; }
+  $('status').textContent = `Done. ${found.length} candidate(s); tap one to zoom.`;
+  map.fitBounds(outline.getBounds());
+  found.forEach((c,i) => {
+    const layer = L.polygon(c.poly.map(toLL), {color:COLORS[i], weight:4-i*.5, fillOpacity:$('mode').value === 'disk' ? .25 : 0})
+      .bindPopup(`#${i+1}: ${describe(c, shape)}`).addTo(results);
+    const li = document.createElement('li');
+    li.style.color = COLORS[i]; li.textContent = describe(c, shape);
+    li.onclick = () => { map.fitBounds(layer.getBounds()); layer.openPopup(); };
+    $('list').appendChild(li);
+  });
+}
+
+$('go').onclick = () => {
+  if (worker) { stop(); $('status').textContent = 'Stopped.'; return; }
+  clearResults();
+  const shape = $('shape').value;
+  worker = new Worker(URL.createObjectURL(new Blob([$('solver').textContent], {type:'text/javascript'})));
+  worker.onmessage = ({data}) => { if (data.done) { stop(); show(data.done, shape); } else $('status').textContent = data.text; };
+  worker.onerror = e => { stop(); $('status').textContent = 'Search failed: ' + e.message; };
+  $('go').textContent = 'Stop';
+  worker.postMessage({world:{boundary:boundary.map(toM), buildings:buildings.map(b => ({rings:b.rings}))},
+    shape, mode:$('mode').value, res:+$('res').value, margin:+$('margin').value});
+};
+['shape','mode','res','margin'].forEach(id => $(id).onchange = clearResults);
+$('reset').onclick = () => { boundary = CENTRAL.map(p => [...p]); clearResults(); drawHandles(); };
+$('file').onchange = async e => {
+  try { useData(JSON.parse(await e.target.files[0].text())); }
+  catch (err) { $('status').textContent = 'Could not read that file: ' + err.message; }
+};
+drawHandles(); download();
+</script>
+</body>
+</html>
